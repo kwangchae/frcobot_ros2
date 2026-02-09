@@ -59,6 +59,10 @@ private:
   double _jnt_position_state[6];
   double _jnt_velocity_state[6];
   double _jnt_torque_state[6];
+  double _prev_command[6];       // Previous cycle's command (for change detection)
+  double _movej_target[6];       // Last MoveJ target sent to robot
+  int _settle_count;             // Consecutive cycles with unchanged command
+  bool _movej_in_progress;       // Whether robot is currently executing MoveJ
   int _control_mode;
   std::string _controller_ip = CONTROLLER_IP_ADDRESS;
   std::unique_ptr<FRRobot> _ptr_robot;

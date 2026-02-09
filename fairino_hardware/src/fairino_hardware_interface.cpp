@@ -125,6 +125,21 @@ hardware_interface::CallbackReturn FairinoHardwareInterface::on_activate(const r
     }else{
         RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "机械臂SDK连接成功！");
     }
+
+    //清除错误状态，上使能，切换到自动模式
+    _ptr_robot->ResetAllError();
+    rclcpp::sleep_for(200ms);
+    errno_t enable_ret = _ptr_robot->RobotEnable(1);
+    if(enable_ret != 0){
+        RCLCPP_WARN(rclcpp::get_logger("FairinoHardwareInterface"), "RobotEnable返回码:%d", enable_ret);
+    }
+    rclcpp::sleep_for(200ms);
+    errno_t mode_ret = _ptr_robot->Mode(0);  //0-自动模式
+    if(mode_ret != 0){
+        RCLCPP_WARN(rclcpp::get_logger("FairinoHardwareInterface"), "Mode(0)返回码:%d", mode_ret);
+    }
+    rclcpp::sleep_for(200ms);
+
     //做第一步的工作，读取当前状态数据
     JointPos jntpos;
     returncode = _ptr_robot->GetActualJointPosDegree(0,&jntpos);
@@ -135,9 +150,14 @@ hardware_interface::CallbackReturn FairinoHardwareInterface::on_activate(const r
     if(returncode == 0){
         for(int j=0;j<6;j++){
             _jnt_position_command[j] = jntpos.jPos[j]/180.0*M_PI;
+            _prev_command[j] = _jnt_position_command[j];
+            _movej_target[j] = _jnt_position_command[j];
         }
+        _settle_count = 0;
+        _movej_in_progress = false;
         RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"),"初始指令位置: %f,%f,%f,%f,%f,%f",_jnt_position_command[0],\
-        _jnt_position_command[1],_jnt_position_command[2],_jnt_position_command[3],_jnt_position_command[4],_jnt_position_command[5]);    
+        _jnt_position_command[1],_jnt_position_command[2],_jnt_position_command[3],_jnt_position_command[4],_jnt_position_command[5]);
+        RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "MoveJ模式就绪");
         RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "机械臂硬件启动成功!");
         return hardware_interface::CallbackReturn::SUCCESS;
     }else{
@@ -182,23 +202,73 @@ hardware_interface::return_type FairinoHardwareInterface::read(const rclcpp::Tim
 hardware_interface::return_type FairinoHardwareInterface::write(const rclcpp::Time& time,const rclcpp::Duration& period)
 {
     if(_control_mode == 0){//位置控制模式
-        if (std::any_of(&_jnt_position_command[0], &_jnt_position_command[5],\
+        if (std::any_of(&_jnt_position_command[0], &_jnt_position_command[6],\
             [](double c) { return not std::isfinite(c); })) {
             return hardware_interface::return_type::ERROR;
         }
-        JointPos cmd;
-        ExaxisPos extcmd{0,0,0,0};
-        for(auto j=0;j<6;j++){
-            cmd.jPos[j] = _jnt_position_command[j]/M_PI*180; //注意单位转换
+
+        // Detect if command changed from previous cycle
+        bool command_changed = false;
+        for(int i = 0; i < 6; i++){
+            if(std::abs(_jnt_position_command[i] - _prev_command[i]) > 1e-6){
+                command_changed = true;
+                break;
+            }
         }
-        //RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "ServoJ下发位置:%f,%f,%f,%f,%f,%f",\
-            cmd.jPos[0],cmd.jPos[1],cmd.jPos[2],cmd.jPos[3],cmd.jPos[4],cmd.jPos[5]);
-        int returncode = _ptr_robot->ServoJ(&cmd,&extcmd,0,0,0.008,0,0);
-        if(returncode != 0){
-            RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "ServoJ指令下发错误,错误码:%d",returncode);
+
+        if(command_changed){
+            _settle_count = 0;
+        }else{
+            _settle_count++;
         }
+
+        // Check if command has settled (unchanged for 10 cycles = 100ms at 100Hz)
+        // and differs from the last MoveJ target
+        if(_settle_count >= 10 && !_movej_in_progress){
+            bool differs_from_target = false;
+            for(int i = 0; i < 6; i++){
+                if(std::abs(_jnt_position_command[i] - _movej_target[i]) > 0.001){
+                    differs_from_target = true;
+                    break;
+                }
+            }
+
+            if(differs_from_target){
+                JointPos cmd;
+                ExaxisPos extcmd{0,0,0,0};
+                DescPose offset_pos{0,0,0,0,0,0};
+                for(int j = 0; j < 6; j++){
+                    cmd.jPos[j] = _jnt_position_command[j] / M_PI * 180.0; //弧度转角度
+                }
+
+                RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"),
+                    "MoveJ目标: %.2f,%.2f,%.2f,%.2f,%.2f,%.2f (deg)",
+                    cmd.jPos[0],cmd.jPos[1],cmd.jPos[2],cmd.jPos[3],cmd.jPos[4],cmd.jPos[5]);
+
+                _movej_in_progress = true;
+                // MoveJ: vel=20%, acc=20%, ovl=20%, blendT=-1.0 (blocking)
+                int returncode = _ptr_robot->MoveJ(&cmd, 0, 0, 20.0, 20.0, 20.0, &extcmd, -1.0, 0, &offset_pos);
+                _movej_in_progress = false;
+
+                if(returncode != 0){
+                    RCLCPP_WARN(rclcpp::get_logger("FairinoHardwareInterface"),
+                        "MoveJ错误码:%d", returncode);
+                }else{
+                    RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "MoveJ完成");
+                    for(int j = 0; j < 6; j++){
+                        _movej_target[j] = _jnt_position_command[j];
+                    }
+                }
+            }
+        }
+
+        // Save current command for next cycle comparison
+        for(int i = 0; i < 6; i++){
+            _prev_command[i] = _jnt_position_command[i];
+        }
+
     }else if(_control_mode == 1){//扭矩控制模式
-        if (std::any_of(&_jnt_torque_command[0], &_jnt_torque_command[5],\
+        if (std::any_of(&_jnt_torque_command[0], &_jnt_torque_command[6],\
             [](double c) { return not std::isfinite(c); })) {
             return hardware_interface::return_type::ERROR;
         }
@@ -207,7 +277,7 @@ hardware_interface::return_type FairinoHardwareInterface::write(const rclcpp::Ti
         RCLCPP_INFO(rclcpp::get_logger("FairinoHardwareInterface"), "指令发送错误:未识别当前所处控制模式");
         return hardware_interface::return_type::ERROR;
     }
- 
+
     return hardware_interface::return_type::OK;
 }
 
