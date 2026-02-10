@@ -5,6 +5,10 @@
 
         <ros2_control name="${name}" type="system">
             <hardware>
+                <!-- 시뮬레이션: Mock 사용 -->
+                <!-- <plugin>mock_components/GenericSystem</plugin> -->
+
+                <!-- 실제 로봇: 아래 대신 위를 주석 처리 -->
                 <plugin>fairino_hardware/FairinoHardwareInterface</plugin>
             </hardware>
             <joint name="j1">
